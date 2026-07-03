@@ -155,7 +155,7 @@
   </div>
 
 <script>
-const GEMINI_MODEL = 'gemini-2.5-flash';
+const GEMINI_MODEL = 'gemini-2.5-pro';
 const $ = id => document.getElementById(id);
 $('geminiKey').value = localStorage.getItem('gemini_api_key') || '';
 $('geminiKey').oninput = e => localStorage.setItem('gemini_api_key', e.target.value.trim());
@@ -342,15 +342,16 @@ const PROMPT = `あなたは中古衣類をメルカリに出品するプロで�
  "size":"簡潔なサイズ表記のみ（例: メンズ M / レディース S / Free）。『日本◯サイズ相当』『身長◯cm向け』などの補足は一切書かない",
  "material":"素材（タグから。独自素材名があれば併記）",
  "status":"商品のコンディションだけを簡潔に書く。汚れ・傷・色あせ・毛玉・におい・ほつれ・金具不具合などの有無や箇所、使用感の程度のみ。ブランド紹介・素材機能・色やデザインの魅力は絶対に含めない。特筆すべき難がなければ1文で簡潔に（例: 『目立った傷や汚れはありません。』）。難がある場合のみその箇所を簡潔に追記",
- "hooks":["▼ で始まる短く端的なアピールを3つ。各15〜28字程度。商品の強み（希少性・機能・状態・ブランド・用途）をピンポイントで。文末に句点（。）は付けない。だらだら説明しない"],
- "hashtags":["#で始まるタグ10〜14個。ブランド英/カナ・アイテム・用途・季節など"],
+ "hooks":["▼ で始まるアピール見出しを3つ。各15〜28字。写真から読み取れる『この商品だけの具体的な事実』を必ず核にする：柄の名前（例: ノバチェック/モノグラム/バーバリーチェック）、代表モデル名や型番、象徴的なディテール（例: 玉虫色の光沢/馬蹄型ステッチ/リブの配色）、素材の質感（例: 肉厚ヘビーオンス/とろみのあるレーヨン）、タグから分かる年代（例: 90sヴィンテージタグ）など。良い例:『▼ ブランドを象徴するノバチェック柄』『▼ 90s USA製ヴィンテージタグ』。禁止: どの服にも当てはまる抽象表現（『ストリートスタイルに合う』『幅広いコーデに活躍』『オールシーズン使える』等）。3つはそれぞれ別の観点で: ①デザイン・柄・ディテールの見どころ ②ブランド価値・希少性・年代 ③状態・機能・サイズ感の魅力。文末に句点（。）は付けない"],
+ "hashtags":["#で始まるタグ12〜16個。検索流入を最大化する構成にする: ①ブランド名（英語とカタカナの両方。例: #patagonia #パタゴニア）②アイテム名・柄名・モデル名（例: #フリースジャケット #レトロX）③そのブランドのデザイナー名や創業者名（広く知られている場合。例: #ラフシモンズ）④そのブランドやアイテムの著名な愛用者・着用者（世間で広く知られている場合のみ。例: #キムタク #木村拓哉）⑤ファッション系統ワード（例: #アメカジ #古着男子 #古着女子 #ヴィンテージ）⑥季節・用途（例: #秋冬 #アウトドア）。注意: 確信が持てない人名・コラボ名・デザイナー名は絶対に入れない（間違った人名タグは逆効果）。商品と無関係な人気ワードの羅列もしない"],
+ "memo_check":["出品者の補足メモがある場合のみ: メモに書かれた各内容を、どのフィールドにどう反映したか1行ずつ列挙（反映漏れ確認用）。メモが無ければ空配列 []"],
  "meas_title":"採寸セクション見出し（衣類は『平置き実寸』、バッグ/靴/小物は『サイズ』）",
  "meas_fields":["この商品に合った標準的な採寸項目名の配列。トップス→肩幅,身幅,着丈,袖丈 / パンツ→ウエスト,股上,股下,わたり幅,裾幅 / スカート→ウエスト,着丈,ヒップ / ワンピース→肩幅,身幅,着丈 / バッグ→高さ,幅,マチ,持ち手の長さ / 靴→ソール全長,横幅 / 帽子→頭周り など"],
  "brand_en":"サムネ用のブランド英字表記（例: patagonia / Engineered Garments）",
  "size_short":"サムネ用の短いサイズ表記（例: Size S / XS）",
  "price_low":整数, "price_high":整数
 }
-ルール: タグ写真からブランド・サイズ・素材・生産国を正確に読む。読めない項目は推測しすぎず空に。嘘や過度な断定はしない。状態の難は隠さない。titleは40字以内厳守。`;
+ルール: タグ写真からブランド・サイズ・素材・生産国を正確に読む。読めない項目は推測しすぎず空に。嘘や過度な断定はしない。状態の難は隠さない。titleは40字以内厳守。hooksは写真に写っている具体的事実だけを根拠にし、汎用的な宣伝文句は書かない。hashtagsの人名・デザイナー名は世間で広く知られた事実のみ（不確かなら入れない）。`;
 
 const sleep = ms => new Promise(r=>setTimeout(r,ms));
 
@@ -358,13 +359,21 @@ async function callGemini(){
   const key = localStorage.getItem('gemini_api_key') || '';
   if(!key) throw new Error('Gemini APIキーを入力してください');
   const memo = $('memo').value.trim();
-  const fullPrompt = PROMPT +
-    '\n\n【出品者からの補足メモ】（最優先で反映。汚れ・傷など状態の話は status に、特徴・用途・希少性などは hooks や商品詳細に自然に反映する）：\n' +
-    (memo || '特になし');
-  const parts = [{text:fullPrompt}, ...images.map(i=>({inline_data:{mime_type:i.mime, data:i.base64}}))];
+  const parts = [{text:PROMPT}, ...images.map(i=>({inline_data:{mime_type:i.mime, data:i.base64}}))];
+  if(memo){
+    parts.push({text:`【最重要・必ず守ること】以下は出品者本人が実物を確認して書いた補足メモです。写真より優先される一次情報です。全ての内容を漏れなくJSONに反映してください。
+---
+${memo}
+---
+反映ルール:
+・汚れ/傷/シミ/色あせ/毛玉/ほつれ/使用感など状態に関する記述 → "status" に必ず具体的に盛り込む（例: メモ「右腰に汚れあり※写真参照」→ status「右腰部分に汚れがあります。写真にてご確認ください。」）。"condition" の選択にもこの内容を反映する
+・特徴/希少性/完売品・廃番/購入時期/付属品/用途などの情報 → "hooks"・"title"・該当フィールドに自然に反映する
+・メモの内容と写真の見た目が食い違う場合は、メモを優先する
+・最後に "memo_check" に、メモの各内容をどのフィールドに反映したかを1行ずつ書くこと。反映できていない内容が残っていたら、書き終える前にJSONを修正すること`});
+  }
   const body = { contents:[{parts}], generationConfig:{responseMimeType:"application/json", temperature:0.4} };
 
-  const models = [GEMINI_MODEL, 'gemini-2.5-flash-lite', 'gemini-flash-latest'];
+  const models = [GEMINI_MODEL, 'gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-flash-latest'];
   let lastErr = '';
   for(const model of models){
     for(let attempt=0; attempt<3; attempt++){
@@ -376,6 +385,10 @@ async function callGemini(){
         lastErr = 'レート制限(429)';
         showStatus('info','無料枠の上限のため別モデルに切り替えます…');
         break; // 内側ループを抜けて次のモデルへ
+      }
+      if(res.status===404 || res.status===403){ // このキーでは使えないモデル：次のモデルへ
+        lastErr = 'モデル利用不可('+res.status+')';
+        break;
       }
       if(res.status===503 || res.status===500){ // 混雑・一時エラー：待って再試行
         lastErr = '混雑('+res.status+')';
@@ -454,9 +467,11 @@ ${tags}`;
 
 function showResult(){
   const g = gen;
+  const mc = (g.memo_check||[]).filter(Boolean);
   $('meta').innerHTML =
     `<b>カテゴリ：</b>${g.category||'-'}<br><b>商品の状態：</b>${g.condition||'-'}<br>`+
-    `<b>推奨価格：</b>¥${(g.price_low||0).toLocaleString()} 〜 ¥${(g.price_high||0).toLocaleString()}`;
+    `<b>推奨価格：</b>¥${(g.price_low||0).toLocaleString()} 〜 ¥${(g.price_high||0).toLocaleString()}`+
+    (mc.length ? `<div style="margin-top:8px; padding:8px 10px; background:#f0fdf4; border-radius:8px; font-size:12px;"><b>📝 メモの反映状況：</b><br>${mc.map(escHtml).join('<br>')}</div>` : '');
   $('title').value = g.title || '';
   updateTitleLen();
   renderMeas();
@@ -475,6 +490,7 @@ $('title').oninput = updateTitleLen;
 
 $('analyze').onclick = async ()=>{
   $('analyze').disabled=true; $('analyze').textContent='生成中…';
+  showStatus('info','生成中… 高精度モデルを使うため20〜30秒ほどかかることがあります。');
   try{ gen = await callGemini(); showResult(); showStatus('ok','生成しました。採寸を入れて「作り直す」、内容を確認してコピーしてください。'); }
   catch(e){ showStatus('err', e.message); }
   finally{ $('analyze').disabled=false; $('analyze').textContent='出品文を生成'; }
