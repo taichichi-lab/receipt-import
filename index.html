@@ -22,8 +22,8 @@
   .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; margin-bottom:16px; }
   .card h2 { font-size:15px; margin:0 0 10px; }
   label { font-size:13px; color:var(--muted); display:block; margin-bottom:4px; }
-  input[type=text], input[type=password], input[type=number], input[type=date] {
-    width:100%; padding:9px 10px; border:1px solid var(--line); border-radius:8px; font-size:14px; }
+  input[type=text], input[type=password], input[type=number], input[type=date], select {
+    width:100%; padding:9px 10px; border:1px solid var(--line); border-radius:8px; font-size:14px; background:#fff; }
   .row-flex { display:flex; gap:8px; flex-wrap:wrap; }
   button { cursor:pointer; border:none; border-radius:8px; font-size:14px; font-weight:bold; padding:10px 16px; }
   .btn-main { background:var(--accent); color:#fff; }
@@ -38,8 +38,9 @@
   th,td { border:1px solid var(--line); padding:4px; text-align:left; }
   th { background:#f3f4f6; font-size:12px; }
   td input { border:none; padding:6px; font-size:13px; }
+  td input.need { background:#fff7d6; }
   td.num input { text-align:right; }
-  .status { font-size:13px; padding:10px 12px; border-radius:8px; margin-top:10px; display:none; }
+  .status { font-size:13px; padding:10px 12px; border-radius:8px; margin-top:10px; display:none; white-space:pre-line; }
   .status.ok { background:#dcfce7; color:#166534; display:block; }
   .status.err { background:#fee2e2; color:#991b1b; display:block; }
   .status.info { background:#dbeafe; color:#1e40af; display:block; }
@@ -72,7 +73,13 @@
     <div style="height:10px"></div>
     <label>合言葉（receipt-endpoint.gs の RECEIPT_TOKEN と同じ文字列）</label>
     <input type="text" id="token" placeholder="例: myreceipt2026">
-    <div class="hint">入力すると自動保存され、次回から入力不要です。</div>
+    <div style="height:10px"></div>
+    <label>読み取りモデル</label>
+    <select id="model">
+      <option value="gemini-2.5-flash-lite">軽量（速い・無料枠が多い）</option>
+      <option value="gemini-2.5-flash">高精度（少し遅い・無料枠は少なめ）</option>
+    </select>
+    <div class="hint">入力すると自動保存され、次回から入力不要です。読み間違いが多いときは「高精度」に切り替えてください。</div>
     </div>
   </div>
 
@@ -85,7 +92,7 @@
     <input type="file" id="fileCam" accept="image/*" capture="environment" multiple hidden>
     <input type="file" id="fileLib" accept="image/*" multiple hidden>
     <div class="thumbs" id="thumbs"></div>
-    <div class="hint">複数枚OK。1枚＝1レシート（複数商品は自動で分けます）</div>
+    <div class="hint">複数枚OK。1枚＝1レシート（複数商品は自動で分けます）。店名のロゴと一番下の合計欄まで写してください。</div>
     <div style="height:12px"></div>
     <button class="btn-main" id="analyze" disabled>解析する</button>
     <div class="status" id="analyzeStatus"></div>
@@ -93,7 +100,7 @@
 
   <div class="card" id="resultCard" style="display:none;">
     <h2>③ 確認・修正してから追加</h2>
-    <div class="hint">品名・金額・日付・仕入先を直せます。セカストは税込（税抜×1.1）に換算済み。</div>
+    <div class="hint">品名・金額・日付・仕入先を直せます。税抜のレシートは自動で税込に直しています。黄色の欄は判定できなかったので選んでください。</div>
     <table id="tbl">
       <thead><tr><th>仕入日</th><th>品名</th><th>金額(税込)</th><th>店名</th><th>仕入先</th><th></th></tr></thead>
       <tbody></tbody>
@@ -113,8 +120,8 @@
   </div>
 
 <script>
-const GEMINI_MODEL = 'gemini-2.5-flash-lite'; // 無料枠が大きく429(上限)に当たりにくい。精度が足りなければ 'gemini-2.5-flash' に
-const ANALYZE_TIMEOUT_MS = 60000; // 1枚あたりの最大待ち時間（これを超えたらエラーで抜ける）
+const ANALYZE_TIMEOUT_MS = 60000; // 1枚あたりの最大待ち時間
+const TAX_RATE = 1.1;             // 衣類・雑貨は標準税率10%
 const $ = id => document.getElementById(id);
 const store = {
   get k(){return localStorage.getItem('gemini_api_key')||''},
@@ -123,11 +130,14 @@ const store = {
   set u(v){localStorage.setItem('receipt_gas_url',v)},
   get t(){return localStorage.getItem('receipt_token')||''},
   set t(v){localStorage.setItem('receipt_token',v)},
+  get m(){return localStorage.getItem('receipt_model')||'gemini-2.5-flash-lite'},
+  set m(v){localStorage.setItem('receipt_model',v)},
 };
-$('geminiKey').value = store.k; $('gasUrl').value = store.u; $('token').value = store.t;
+$('geminiKey').value = store.k; $('gasUrl').value = store.u; $('token').value = store.t; $('model').value = store.m;
 $('geminiKey').oninput = e => store.k = e.target.value.trim();
 $('gasUrl').oninput   = e => store.u = e.target.value.trim();
 $('token').oninput    = e => store.t = e.target.value.trim();
+$('model').onchange   = e => store.m = e.target.value;
 
 let images = []; // {dataUrl, base64, mime}
 
@@ -160,32 +170,48 @@ function setCollapsed(c){
 $('setHead').onclick = ()=> setCollapsed($('setBody').style.display !== 'none');
 setCollapsed(settingsComplete());
 
-const PROMPT = `あなたは日本の中古品店（トレジャーファクトリー/トレファク、セカンドストリート/2nd STREET/セカスト、ハードオフ 等）のレシート（領収書）を読み取る専門係です。写真が斜めや湾曲していても、各行とその右端の金額の対応を一つずつ丁寧に確認して正確に読み取ってください。
+// ===== AIへの指示文 =====
+// 変更点：金額は「印字どおり」に返させ、税込換算はアプリ側の計算で行う（AI任せにしない）
+//         店名は仕入先リストを渡して「どの店か」を選ばせる
+const PROMPT_BASE = `あなたは日本の中古品店（トレジャーファクトリー/トレファク、セカンドストリート/2nd STREET/セカスト、ハードオフ/モードオフ 等）のレシート（領収書）を読み取る専門係です。写真が斜めや湾曲していても、各行とその右端の金額の対応を一つずつ丁寧に確認して正確に読み取ってください。
 画像から明細を抽出し、次のJSONだけを返してください（前後の説明やマークダウンは一切不要）。
-{"store":"店舗名","total":合計金額の整数,"items":[{"name":"品名 または 値引きの表記","amount":金額の整数(円),"date":"YYYY/MM/DD"}]}
+{"store":"店舗名","storeKey":"候補リストのkey または 空文字","phone":"レシートの電話番号","address":"レシートの住所","taxMode":"込 または 抜","subtotal":小計の整数,"tax":消費税額の整数,"total":合計金額の整数,"items":[{"name":"品名 または 値引きの表記","amount":金額の整数(円),"date":"YYYY/MM/DD"}]}
 
 レシートの構造:
-- 明細は「商品行」と「値引き行」が上から順に並ぶ。金額は各行の右端にあり、末尾に「込」（税込）や「円」が付くことが多い。
+- 明細は「商品行」と「値引き行」が上から順に並ぶ。金額は各行の右端にある。
 - 商品行の下に、その商品の商品コード（10桁以上の数字だけの行）が入ることがある。数字だけの行は商品ではないので出力しない。
 - 「50%割引」「▲イベント200円割引」「値引き」「クーポン」などの値引き行は、直前の商品に対する値引き。
 
-出力ルール（重要）:
-- items は必ずレシートに印字された上からの順番で並べる（商品→その値引き→次の商品→その値引き…）。金額の引き算はこちらで行うので、値引きは独立した行として **amount をマイナス** で素直に出す。商品の amount に値引きを混ぜない。
-- 各 amount はレシート右端に印字された金額そのもの（商品はプラス、値引きはマイナス）。税抜表示のときだけ税込(×1.1,四捨五入)に直す。「込」表示ならそのまま。
-- date はレシートの購入日（YYYY/MM/DD）。全 item に同じ日付を入れてよい。
-- store は、レシート上部（「★お買取…」の下あたり）の店舗名を、チェーン名も含め省略せず正確に（例:「トレジャーファクトリー足立西新井店」「セカンドストリート○○店」）。かすれていても推測で補完する。
-- total はレシートの「合計」の金額（整数）。
+金額のルール（最重要）:
+- 各 amount はレシート右端に印字された数字を **そのまま** 書く。税込への換算はしないこと（換算はこちらで行う）。
+- 値引きは独立した行として amount をマイナスで出す。商品の amount に値引きを混ぜない。
+- taxMode は、明細の金額が税込なら "込"、税抜なら "抜"。
+  ・金額の末尾に「込」「(内)」「内税」があれば "込"。
+  ・「外税」「(税抜)」「本体価格」の表記がある、または「小計＋消費税＝合計」の形で小計と合計が違う場合は "抜"。
+- subtotal は「小計」、tax は「消費税」「(10%対象 税額)」などの税額、total は税込の「合計」。無い項目は 0。
 - 合計・小計・お釣り・預り額・ポイント残高・消費税・会員番号・電話番号は items に含めない。
-- 自己検証: items の amount を全部足すと total に一致するはず。合わなければ各行の金額を読み直して直してから返す。`;
 
-const MAX_RETRIES_503 = 3; // 混雑(503)は短い間隔で自動再試行
-const MAX_RETRIES_429 = 1; // レート制限(429)は長め・1回だけ（無駄打ちで1日の上限を食わないため）
+店名のルール:
+- store はレシート上部の店舗名を、チェーン名も含め省略せず書く（例:「トレジャーファクトリー練馬店」「セカンドストリート江古田店」）。
+- ロゴは読み間違えやすいので、ロゴだけで決めず、店名の下の住所・電話番号・「〇〇店」の文字も手がかりにする。
+- 2nd STREET = セカンドストリート（運営は株式会社ゲオ系）。TREASURE FACTORY / トレファクスタイル = トレジャーファクトリー系。
+- storeKey は下の「候補店舗リスト」から、チェーンと地名の両方が一致する店のkeyを1つ選ぶ。自信がなければ空文字にする（無理に選ばない）。
+
+date はレシートの購入日（YYYY/MM/DD）。全 item に同じ日付を入れてよい。`;
+
+function buildPrompt(){
+  const list = SUPPLIERS.map(m=>`${m.key}: ${m.name}`).join('\n');
+  return PROMPT_BASE + `\n\n候補店舗リスト（key: 店名）:\n${list}`;
+}
+
+const MAX_RETRIES_503 = 3;
+const MAX_RETRIES_429 = 1;
 const sleep = ms => new Promise(r=>setTimeout(r, ms));
 
 async function analyzeOnce(img){
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(store.k)}`;
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${store.m}:generateContent?key=${encodeURIComponent(store.k)}`;
   const body = {
-    contents:[{ parts:[ {text:PROMPT}, {inline_data:{mime_type:img.mime, data:img.base64}} ] }],
+    contents:[{ parts:[ {text:buildPrompt()}, {inline_data:{mime_type:img.mime, data:img.base64}} ] }],
     generationConfig:{ responseMimeType:"application/json", temperature:0 }
   };
   const ctrl = new AbortController();
@@ -202,7 +228,7 @@ async function analyzeOnce(img){
   if(!res.ok){
     const errBody = (await res.text()).slice(0,200);
     const msg = res.status === 429
-      ? 'Gemini無料枠の上限に達しました（429）。1日の上限の場合は日本時間の夕方ごろにリセットされます。少し時間をおくか、設定でモデルを軽いものに変えてお試しください。'
+      ? 'Gemini無料枠の上限に達しました（429）。1日の上限の場合は日本時間の夕方ごろにリセットされます。少し時間をおくか、設定でモデルを「軽量」に変えてお試しください。'
       : 'Gemini APIエラー: '+res.status+' '+errBody;
     const err = new Error(msg);
     err.status = res.status;
@@ -212,7 +238,17 @@ async function analyzeOnce(img){
   const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
   const m = text.match(/\{[\s\S]*\}/);
   const json = JSON.parse(m ? m[0] : '{}');
-  return { items: json.items || [], total: Number(json.total) || 0, store: json.store || '' };
+  return {
+    items: json.items || [],
+    total: Number(json.total) || 0,
+    subtotal: Number(json.subtotal) || 0,
+    tax: Number(json.tax) || 0,
+    taxMode: json.taxMode === '抜' ? '抜' : (json.taxMode === '込' ? '込' : ''),
+    store: json.store || '',
+    storeKey: String(json.storeKey || '').trim(),
+    phone: json.phone || '',
+    address: json.address || '',
+  };
 }
 
 async function analyzeOne(img, onRetry){
@@ -222,13 +258,11 @@ async function analyzeOne(img, onRetry){
       return await analyzeOnce(img);
     }catch(e){
       if(e.status === 503 && n503 < MAX_RETRIES_503){
-        const waitMs = 2000 * Math.pow(2, n503++); // 2s, 4s, 8s
+        const waitMs = 2000 * Math.pow(2, n503++);
         if(onRetry) onRetry(503, n503, MAX_RETRIES_503, waitMs);
         await sleep(waitMs);
         continue;
       }
-      // 429（レート/上限）は連打しても跳ね返されて上限を無駄に消費するだけ。
-      // 「分あたり上限」なら1分で回復するので、長めに1回だけ試して、ダメなら諦める。
       if(e.status === 429 && n429 < MAX_RETRIES_429){
         const waitMs = 60000;
         if(onRetry) onRetry(429, ++n429, MAX_RETRIES_429, waitMs);
@@ -241,7 +275,6 @@ async function analyzeOne(img, onRetry){
 }
 
 // 仕入先リスト：起動時にGAS経由で「仕入先詳細」シートから取得する（新店を足せば自動反映）。
-// 下は取得できない時の予備リスト（管理表のプルダウン値＝検索キー_仕入先名）。
 let SUPPLIERS = [
   {key:'tr-ka', name:'トレジャーファクトリー上板橋店'},
   {key:'tr-he', name:'トレファクスタイル平和台店'},
@@ -282,55 +315,62 @@ loadSuppliers();
 
 function normStore_(s){
   return String(s||'').normalize('NFKC').replace(/\s/g,'').toLowerCase()
-    .replace(/^[^0-9a-z぀-ヿ一-鿿]+/,''); // 先頭のゴミ記号（-など読み取り由来）を除去
+    .replace(/^[^0-9a-z぀-ヿ一-鿿]+/,'');
 }
-// 店名からチェーン名や語尾（店・駅◯口・SS等）を除いた「エリア名（地名など）」を取り出す
 function coreArea_(name){
   return normStore_(name)
     .replace(/セカンドストリート|セカスト|2ndstreet|street|トレジャーファクトリー|トレファクスタイル|トレファクファッション|トレファク|ファクトリー|treasurefactory|factory|ハードオフ|hardoff|モードオフ|modeoff|ドンキホーテ|ドンキ|アルペン|alpen|オンライン|online/g,'')
     .replace(/^2nd|^ss|ss$/g,'')
-    .replace(/駅.*$/,'')   // 「◯◯駅西口店」などは駅以降を落として地名だけに
+    .replace(/駅.*$/,'')
     .replace(/店$/,'');
 }
+// レシート店名からチェーンの頭文字（se/tr/ha/do/al）を判定
+function chainPrefix_(s){
+  const sn = normStore_(s);
+  if(/(2nd|セカンド|セカスト|street|ゲオ)/i.test(sn)) return 'se';
+  if(/(トレファク|トレジャー|ファクトリー|trefac|treasure|factory)/i.test(sn)) return 'tr';
+  if(/(ハードオフ|モードオフ|hardoff|modeoff)/i.test(sn)) return 'ha';
+  if(/(ドンキ|donki)/i.test(sn)) return 'do';
+  if(/(アルペン|alpen)/i.test(sn)) return 'al';
+  return '';
+}
+// AIが選んだkeyを検証して採用（チェーンが食い違うときは信用しない）
+function supplierByKey(key, receiptStore){
+  if(!key) return '';
+  const m = SUPPLIERS.find(x=>x.key === key);
+  if(!m) return '';
+  const pre = chainPrefix_(receiptStore);
+  if(pre && !m.key.startsWith(pre)) return '';
+  return m.key + '_' + m.name;
+}
 function supplierFromStore(s){
-  const sn = normStore_(s); // 正規化したレシート店名
+  const sn = normStore_(s);
   if(!sn) return '';
-  let pre = '';
-  if(/(2nd|セカンド|セカスト|street)/i.test(sn)) pre = 'se';
-  else if(/(トレファク|トレジャー|ファクトリー|trefac|treasure|factory)/i.test(sn)) pre = 'tr';
-  else if(/(ハードオフ|モードオフ|hardoff|modeoff)/i.test(sn)) pre = 'ha';
-  else if(/(ドンキ|donki)/i.test(sn)) pre = 'do';
-  else if(/(アルペン|alpen)/i.test(sn)) pre = 'al';
-  const snCore = coreArea_(s); // レシート店名のエリア名
+  const pre = chainPrefix_(s);
+  const snCore = coreArea_(s);
   let best = '', bestLen = 0;
   for(const m of SUPPLIERS){
     if(pre && !m.key.startsWith(pre)) continue;
     const core = coreArea_(m.name);
     if(core.length < 2) continue;
-    // ① シート店名のエリア名がレシート店名に丸ごと含まれれば一致
     let hit = sn.includes(core);
-    // ② 逆に、レシート側のエリア名でシート店名を照合（表記揺れの保険）
     if(!hit && snCore.length >= 2 && core.includes(snCore)) hit = true;
-    // ③ 最後の保険：同一チェーン内でエリア名の先頭2文字一致
     if(!hit && pre && sn.includes(core.slice(0,2))) hit = true;
-    if(hit && core.length > bestLen){ best = m.key + '_' + m.name; bestLen = core.length; } // 最長一致を優先
+    if(hit && core.length > bestLen){ best = m.key + '_' + m.name; bestLen = core.length; }
   }
-  return best; // 判定できなければ空。プルダウンから選んでもらう
+  return best;
 }
 
-// 値引き行かどうか。マイナス金額 or 値引き特有の語（ブランド名OFF-WHITE等を誤検出しない語）で判定
 const DISCOUNT_RE = /(割引|値引|セール|クーポン|ポイント利用|ポイント値引|[%％]\s*off|割\s*引)/i;
 function isDiscount(it){
   return (Number(it.amount) < 0) || DISCOUNT_RE.test(String(it.name||''));
 }
-// 値引き行を直前の商品から差し引き、行としては消す（同一レシート内で処理）
 function applyDiscounts(items){
   const out = [];
   for(const it of (items||[])){
     if(isDiscount(it)){
       const amt = Math.abs(Number(it.amount)||0);
       if(out.length) out[out.length-1].amount = (Number(out[out.length-1].amount)||0) - amt;
-      // 先行商品が無い値引き（注文全体割引が先頭に来た等）は取りこぼすが稀。必要なら手動追加
       continue;
     }
     out.push({...it, amount: Number(it.amount)||0});
@@ -338,13 +378,38 @@ function applyDiscounts(items){
   return out;
 }
 
+// ===== 税込への換算（アプリ側の計算で判定） =====
+// ① 明細の合計がレシート合計と一致 → もともと税込
+// ② 明細の合計×1.1 がレシート合計と一致 → 税抜なので換算
+// ③ 合計が読めなかった時だけAIの判定（taxMode）に従う
+function toTaxIncluded(items, res){
+  const sum = items.reduce((a,it)=>a+it.amount,0);
+  let mode = res.taxMode;
+  if(res.total){
+    if(Math.abs(sum - res.total) <= 1) mode = '込';
+    else if(Math.abs(Math.round(sum*TAX_RATE) - res.total) <= 2) mode = '抜';
+  }
+  if(mode !== '抜') return { items, converted:false };
+  const conv = items.map(it=>({...it, amount: Math.round(it.amount*TAX_RATE)}));
+  // 1商品ずつ四捨五入すると合計が数円ずれるので、ずれは一番高い商品で吸収
+  if(res.total && conv.length){
+    const diff = res.total - conv.reduce((a,it)=>a+it.amount,0);
+    if(diff && Math.abs(diff) <= conv.length){
+      const top = conv.reduce((a,b)=> b.amount > a.amount ? b : a);
+      top.amount += diff;
+    }
+  }
+  return { items:conv, converted:true };
+}
+
+function esc(s){ return String(s||'').replace(/"/g,'&quot;'); }
 function rowHtml(it){
   return `<tr>
     <td><input value="${(it.date||'').replace(/"/g,'')}" style="width:96px"></td>
-    <td><input value="${(it.name||'').replace(/"/g,'&quot;')}"></td>
+    <td><input value="${esc(it.name)}"></td>
     <td class="num"><input type="number" value="${it.amount||0}" style="width:80px"></td>
-    <td><input value="${(it.store||'').replace(/"/g,'&quot;')}" style="width:150px"></td>
-    <td><input list="suppliers" value="${(it.supplier||'').replace(/"/g,'&quot;')}" style="width:200px"></td>
+    <td><input value="${esc(it.store)}" style="width:150px"></td>
+    <td><input list="suppliers" class="${it.supplier ? '' : 'need'}" value="${esc(it.supplier)}" style="width:200px" oninput="this.classList.toggle('need', !this.value)"></td>
     <td><button class="btn-danger" onclick="this.closest('tr').remove()">削除</button></td>
   </tr>`;
 }
@@ -355,17 +420,22 @@ $('analyze').onclick = async () => {
   $('analyze').disabled = true; $('analyze').textContent = '解析中…';
   try{
     let all = [];
-    const warnings = [];
+    const warnings = [], notes = [];
     for(let i=0;i<images.length;i++){
       showAnalyzeStatus('info', `解析中… (${i+1}/${images.length}枚目)`);
       const res = await analyzeOne(images[i], (status, attempt, max, waitMs) => {
         const reason = status === 429 ? 'レート制限(429)' : 'サーバー一時エラー(503)';
         showAnalyzeStatus('info', `${reason}のため${waitMs/1000}秒待って自動再試行します… (${attempt}/${max}回目, ${i+1}/${images.length}枚目)`);
       });
-      const items = applyDiscounts(res.items || []); // 値引き行を直前商品に反映して行から除く
-      const receiptStore = res.store || (items[0] && items[0].store) || '';
-      items.forEach(it => { it.store = receiptStore; it.supplier = supplierFromStore(receiptStore); });
-      // 合計チェック：読み取った金額の合計がレシート合計と食い違えば警告（黙って誤取込しない）
+      const raw = applyDiscounts(res.items || []);
+      const { items, converted } = toTaxIncluded(raw, res);
+      if(converted) notes.push(`${i+1}枚目：税抜表示だったので税込（×1.1）に換算しました`);
+
+      const receiptStore = res.store || '';
+      const supplier = supplierByKey(res.storeKey, receiptStore) || supplierFromStore(receiptStore);
+      if(!supplier) warnings.push(`${i+1}枚目：店名「${receiptStore || '読めず'}」を仕入先リストと照合できませんでした。黄色の欄から選んでください`);
+      items.forEach(it => { it.store = receiptStore; it.supplier = supplier; });
+
       const sum = items.reduce((a,it)=>a+(Number(it.amount)||0),0);
       if(res.total && Math.abs(sum - res.total) > 1){
         warnings.push(`${i+1}枚目：読み取り合計 ¥${sum.toLocaleString()} がレシート合計 ¥${res.total.toLocaleString()} と不一致。金額を確認してください`);
@@ -374,7 +444,8 @@ $('analyze').onclick = async () => {
     }
     $('tbl').querySelector('tbody').innerHTML = all.map(rowHtml).join('');
     $('resultCard').style.display = 'block';
-    if(warnings.length){ showAnalyzeStatus('err', '⚠️ ' + warnings.join(' ／ ')); }
+    if(warnings.length){ showAnalyzeStatus('err', '⚠️ ' + warnings.concat(notes).join('\n')); }
+    else if(notes.length){ showAnalyzeStatus('info', notes.join('\n')); }
     else { showAnalyzeStatus('', ''); }
     showStatus('info', all.length+'件を読み取りました。内容を確認して「管理表に追加」を押してください。');
   }catch(e){ showAnalyzeStatus('err', e.message); }
@@ -402,9 +473,9 @@ $('addBtn').onclick = async () => {
   if(!store.u || !store.t){ showStatus('err','GASのURLと合言葉を設定してください'); return; }
   const rows = collectRows();
   if(!rows.length){ showStatus('err','追加する行がありません'); return; }
+  if(rows.some(r=>!r.supplier)){ showStatus('err','仕入先が空の行があります。黄色の欄を選んでから追加してください'); return; }
   $('addBtn').disabled = true; $('addBtn').textContent='追加中…';
   try{
-    // text/plain にしてCORSプリフライトを回避（GAS Web App向け）
     const res = await fetch(store.u, { method:'POST',
       headers:{'Content-Type':'text/plain;charset=utf-8'},
       body: JSON.stringify({ token: store.t, rows }) });
@@ -417,7 +488,6 @@ $('addBtn').onclick = async () => {
 
 $('copyBtn').onclick = () => {
   const rows = collectRows();
-  // 品名/カテゴリー(空)/カテゴリー集計用(空)/仕入日/金額/仕入先/確認方法/確認内容(空)/販売ルート
   const tsv = rows.map(r=>[r.name,'','',r.date,r.amount,r.supplier,'レシート',r.store,'メルカリ'].join('\t')).join('\n');
   navigator.clipboard.writeText(tsv).then(()=>showStatus('info','コピーしました（数式は入りません。通常は「管理表に追加」を推奨）'));
 };
