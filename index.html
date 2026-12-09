@@ -231,7 +231,7 @@ const PROMPT_BASE = `あなたは日本の中古品店（トレジャーファ�
 date はレシートの購入日（YYYY/MM/DD）。全 item に同じ日付を入れてよい。`;
 
 function buildPrompt(){
-  const list = SUPPLIERS.map(m=>`${m.key}: ${m.name}`).join('\n');
+  const list = SUPPLIERS.map(m=>`${m.key}: ${m.name}${m.phone ? '（TEL ' + m.phone + '）' : ''}`).join('\n');
   return PROMPT_BASE + `\n\n候補店舗リスト（key: 店名）:\n${list}`;
 }
 
@@ -406,6 +406,12 @@ function supplierByKey(key, receiptStore){
 const LEARN_KEY = 'receipt_store_learn';
 function loadLearn(){ try{ return JSON.parse(localStorage.getItem(LEARN_KEY)||'{}'); }catch(e){ return {}; } }
 function normPhone(p){ const d = String(p||'').normalize('NFKC').replace(/\D/g,''); return d.length >= 9 ? d : ''; }
+// 仕入先詳細シートの電話番号と、レシートの電話番号が一致する店（いちばん確実）
+function supplierFromSheetPhone(phone){
+  const ph = normPhone(phone); if(!ph) return '';
+  const m = SUPPLIERS.find(x => normPhone(x.phone) === ph);
+  return m ? m.key + '_' + m.name : '';
+}
 function supplierFromLearn(phone, storeName){
   const L = loadLearn(); const valid = v => v && SUPPLIERS.some(m => m.key+'_'+m.name === v);
   const ph = normPhone(phone); if(ph && valid(L['tel:'+ph])) return L['tel:'+ph];
@@ -524,8 +530,9 @@ $('analyze').onclick = async () => {
       if(converted) notes.push(`${i+1}枚目：税抜表示だったので、合計（税込）を各商品の金額の割合で配分しました`);
 
       const receiptStore = res.store || '';
-      const learned = supplierFromLearn(res.phone, receiptStore);
-      const supplier = learned || supplierByKey(res.storeKey, receiptStore) || supplierFromStore(receiptStore);
+      // 優先順：シートの電話番号 → この端末で覚えた店 → AIの選択(地名チェック付き) → 店名のあいまい照合
+      const supplier = supplierFromSheetPhone(res.phone) || supplierFromLearn(res.phone, receiptStore)
+        || supplierByKey(res.storeKey, receiptStore) || supplierFromStore(receiptStore);
       if(!supplier) warnings.push(`${i+1}枚目：店名「${receiptStore || '読めず'}」を仕入先リストと照合できませんでした。黄色の欄から選んでください（一度選んで追加すると次回から自動で当たります）`);
       items.forEach(it => { it.store = receiptStore; it.supplier = supplier; it.phone = res.phone || ''; });
 
