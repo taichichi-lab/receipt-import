@@ -76,10 +76,11 @@
     <div style="height:10px"></div>
     <label>読み取りモデル</label>
     <select id="model">
+      <option value="gemini-2.5-flash">高精度（おすすめ）</option>
+      <option value="gemini-2.5-pro">最高精度（遅い・無料枠は少なめ）</option>
       <option value="gemini-2.5-flash-lite">軽量（速い・無料枠が多い）</option>
-      <option value="gemini-2.5-flash">高精度（少し遅い・無料枠は少なめ）</option>
     </select>
-    <div class="hint">入力すると自動保存され、次回から入力不要です。読み間違いが多いときは「高精度」に切り替えてください。</div>
+    <div class="hint">入力すると自動保存され、次回から入力不要です。無料枠の上限に達したときは、自動で軽いモデルに切り替えて続けます。</div>
     </div>
   </div>
 
@@ -100,7 +101,7 @@
 
   <div class="card" id="resultCard" style="display:none;">
     <h2>③ 確認・修正してから追加</h2>
-    <div class="hint">品名・金額・日付・仕入先を直せます。税抜のレシートは自動で税込に直しています。黄色の欄は判定できなかったので選んでください。</div>
+    <div class="hint">品名・金額・日付・仕入先を直せます。税抜のレシートは自動で税込に、お会計全体の値引きは各商品に配分しています。黄色の欄は判定できなかったので選んでください。</div>
     <table id="tbl">
       <thead><tr><th>仕入日</th><th>品名</th><th>金額(税込)</th><th>店名</th><th>仕入先</th><th></th></tr></thead>
       <tbody></tbody>
@@ -130,8 +131,8 @@ const store = {
   set u(v){localStorage.setItem('receipt_gas_url',v)},
   get t(){return localStorage.getItem('receipt_token')||''},
   set t(v){localStorage.setItem('receipt_token',v)},
-  get m(){return localStorage.getItem('receipt_model')||'gemini-2.5-flash-lite'},
-  set m(v){localStorage.setItem('receipt_model',v)},
+  get m(){return localStorage.getItem('receipt_model2')||'gemini-2.5-flash'},
+  set m(v){localStorage.setItem('receipt_model2',v)},
 };
 $('geminiKey').value = store.k; $('gasUrl').value = store.u; $('token').value = store.t; $('model').value = store.m;
 $('geminiKey').oninput = e => store.k = e.target.value.trim();
@@ -175,12 +176,15 @@ setCollapsed(settingsComplete());
 //         店名は仕入先リストを渡して「どの店か」を選ばせる
 const PROMPT_BASE = `あなたは日本の中古品店（トレジャーファクトリー/トレファク、セカンドストリート/2nd STREET/セカスト、ハードオフ/モードオフ 等）のレシート（領収書）を読み取る専門係です。写真が斜めや湾曲していても、各行とその右端の金額の対応を一つずつ丁寧に確認して正確に読み取ってください。
 画像から明細を抽出し、次のJSONだけを返してください（前後の説明やマークダウンは一切不要）。
-{"store":"店舗名","storeKey":"候補リストのkey または 空文字","phone":"レシートの電話番号","address":"レシートの住所","taxMode":"込 または 抜","subtotal":小計の整数,"tax":消費税額の整数,"total":合計金額の整数,"items":[{"name":"品名 または 値引きの表記","amount":金額の整数(円),"date":"YYYY/MM/DD"}]}
+{"store":"店舗名","storeKey":"候補リストのkey または 空文字","phone":"レシートの電話番号","address":"レシートの住所","taxMode":"込 または 抜","subtotal":小計の整数,"tax":消費税額の整数,"total":合計金額の整数,"items":[{"kind":"item または discount または receipt_discount","target":値引き対象の商品の番号(0始まり・itemだけ数える。discountの時のみ),"name":"品名 または 値引きの表記","amount":金額の整数(円),"date":"YYYY/MM/DD"}],"check":"明細の合計と合計欄が合うかの自己確認メモ(1行)"}
 
 レシートの構造:
 - 明細は「商品行」と「値引き行」が上から順に並ぶ。金額は各行の右端にある。
 - 商品行の下に、その商品の商品コード（10桁以上の数字だけの行）が入ることがある。数字だけの行は商品ではないので出力しない。
-- 「50%割引」「▲イベント200円割引」「値引き」「クーポン」などの値引き行は、直前の商品に対する値引き。
+- 「50%割引」「▲イベント200円割引」「値引き」「クーポン」などの値引き行は、基本は直前の商品に対する値引き → kind:"discount"、target にその商品の番号。
+- 小計の下にある「小計値引」「会計値引」「お会計から◯%OFF」「クーポン(会計全体)」のように、特定の商品ではなくお会計全体にかかる値引きは kind:"receipt_discount"。
+- 金額の前の「▲」「-」「△」は値引き（マイナス）の印。
+- 商品行は kind:"item"。
 
 金額のルール（最重要）:
 - 各 amount はレシート右端に印字された数字を **そのまま** 書く。税込への換算はしないこと（換算はこちらで行う）。
@@ -189,13 +193,16 @@ const PROMPT_BASE = `あなたは日本の中古品店（トレジャーファ�
   ・金額の末尾に「込」「(内)」「内税」があれば "込"。
   ・「外税」「(税抜)」「本体価格」の表記がある、または「小計＋消費税＝合計」の形で小計と合計が違う場合は "抜"。
 - subtotal は「小計」、tax は「消費税」「(10%対象 税額)」などの税額、total は税込の「合計」。無い項目は 0。
-- 合計・小計・お釣り・預り額・ポイント残高・消費税・会員番号・電話番号は items に含めない。
+- 合計・小計・お釣り・預り額・ポイント残高・付与ポイント・消費税・会員番号・電話番号・支払方法(現金/クレジット/電子マネー)の行は items に含めない。
+- 「ポイント利用」「ポイント値引」は会計全体の値引きとして kind:"receipt_discount" で出す。
+- 答える前に、items の金額(値引き込み)を足した値が「小計」または「合計」と合うか確かめる。合わなければ画像を見直して読み違い・読み漏れを直す。結果を check に書く。
 
 店名のルール:
 - store はレシート上部の店舗名を、チェーン名も含め省略せず書く（例:「トレジャーファクトリー練馬店」「セカンドストリート江古田店」）。
 - ロゴは読み間違えやすいので、ロゴだけで決めず、店名の下の住所・電話番号・「〇〇店」の文字も手がかりにする。
 - 2nd STREET = セカンドストリート（運営は株式会社ゲオ系）。TREASURE FACTORY / トレファクスタイル = トレジャーファクトリー系。
-- storeKey は下の「候補店舗リスト」から、チェーンと地名の両方が一致する店のkeyを1つ選ぶ。自信がなければ空文字にする（無理に選ばない）。
+- storeKey は下の「候補店舗リスト」から、チェーンと地名の両方が一致する店のkeyを1つ選ぶ。同じチェーンでも地名（〇〇店の〇〇）が違えば別の店。自信がなければ空文字にする（無理に選ばない）。
+- phone はハイフン付きでそのまま書く（読めなければ空文字）。店の特定に一番確実な手がかりなので、必ず探す。
 
 date はレシートの購入日（YYYY/MM/DD）。全 item に同じ日付を入れてよい。`;
 
@@ -208,11 +215,13 @@ const MAX_RETRIES_503 = 3;
 const MAX_RETRIES_429 = 1;
 const sleep = ms => new Promise(r=>setTimeout(r, ms));
 
-async function analyzeOnce(img){
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${store.m}:generateContent?key=${encodeURIComponent(store.k)}`;
+async function analyzeOnce(img, model){
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(store.k)}`;
   const body = {
     contents:[{ parts:[ {text:buildPrompt()}, {inline_data:{mime_type:img.mime, data:img.base64}} ] }],
-    generationConfig:{ responseMimeType:"application/json", temperature:0 }
+    generationConfig:{ responseMimeType:"application/json", temperature:0,
+      // 軽量モデルは標準だと「考える」処理が無いので、検算のために少し考えさせる
+      ...(model.includes('lite') ? { thinkingConfig:{ thinkingBudget:2048 } } : {}) }
   };
   const ctrl = new AbortController();
   const timer = setTimeout(()=>ctrl.abort(), ANALYZE_TIMEOUT_MS);
@@ -251,11 +260,29 @@ async function analyzeOnce(img){
   };
 }
 
+// 無料枠切れ(429)・使えないモデル(404/403)の時は、順に軽いモデルへ切り替える
+function modelChain(){
+  const all = ['gemini-2.5-pro','gemini-2.5-flash','gemini-2.5-flash-lite'];
+  return all.slice(Math.max(0, all.indexOf(store.m)));
+}
 async function analyzeOne(img, onRetry){
+  const chain = modelChain();
+  for(let mi=0; mi<chain.length; mi++){
+    try{ return await analyzeWithRetry(img, chain[mi], onRetry, mi < chain.length-1); }
+    catch(e){
+      if((e.status === 429 || e.status === 404 || e.status === 403) && mi < chain.length-1){
+        if(onRetry) onRetry('switch', 0, 0, 0, chain[mi+1]);
+        continue;
+      }
+      throw e;
+    }
+  }
+}
+async function analyzeWithRetry(img, model, onRetry, canSwitch){
   let n503 = 0, n429 = 0;
   for(;;){
     try{
-      return await analyzeOnce(img);
+      return await analyzeOnce(img, model);
     }catch(e){
       if(e.status === 503 && n503 < MAX_RETRIES_503){
         const waitMs = 2000 * Math.pow(2, n503++);
@@ -263,7 +290,7 @@ async function analyzeOne(img, onRetry){
         await sleep(waitMs);
         continue;
       }
-      if(e.status === 429 && n429 < MAX_RETRIES_429){
+      if(e.status === 429 && !canSwitch && n429 < MAX_RETRIES_429){
         const waitMs = 60000;
         if(onRetry) onRetry(429, ++n429, MAX_RETRIES_429, waitMs);
         await sleep(waitMs);
@@ -334,14 +361,37 @@ function chainPrefix_(s){
   if(/(アルペン|alpen)/i.test(sn)) return 'al';
   return '';
 }
-// AIが選んだkeyを検証して採用（チェーンが食い違うときは信用しない）
+// AIが選んだkeyを検証して採用（チェーンや地名が食い違うときは信用しない）
 function supplierByKey(key, receiptStore){
   if(!key) return '';
   const m = SUPPLIERS.find(x=>x.key === key);
   if(!m) return '';
   const pre = chainPrefix_(receiptStore);
   if(pre && !m.key.startsWith(pre)) return '';
+  // 地名チェック：候補の地名がレシート店名に無く、レシート側にも別の地名が書いてあれば別店舗とみなす
+  const core = coreArea_(m.name), sn = normStore_(receiptStore), snCore = coreArea_(receiptStore);
+  if(core.length >= 2 && snCore.length >= 2 && !sn.includes(core) && !core.includes(snCore)) return '';
   return m.key + '_' + m.name;
+}
+
+// ===== 店舗の学習：一度登録したレシートの電話番号・店名→仕入先を覚える =====
+const LEARN_KEY = 'receipt_store_learn';
+function loadLearn(){ try{ return JSON.parse(localStorage.getItem(LEARN_KEY)||'{}'); }catch(e){ return {}; } }
+function normPhone(p){ const d = String(p||'').normalize('NFKC').replace(/\D/g,''); return d.length >= 9 ? d : ''; }
+function supplierFromLearn(phone, storeName){
+  const L = loadLearn(); const valid = v => v && SUPPLIERS.some(m => m.key+'_'+m.name === v);
+  const ph = normPhone(phone); if(ph && valid(L['tel:'+ph])) return L['tel:'+ph];
+  const nm = normStore_(storeName); if(nm && valid(L['name:'+nm])) return L['name:'+nm];
+  return '';
+}
+function rememberStores(rows){
+  const L = loadLearn();
+  rows.forEach(r=>{
+    if(!r.supplier) return;
+    const ph = normPhone(r.phone); if(ph) L['tel:'+ph] = r.supplier;
+    const nm = normStore_(r.store); if(nm) L['name:'+nm] = r.supplier;
+  });
+  try{ localStorage.setItem(LEARN_KEY, JSON.stringify(L)); }catch(e){}
 }
 function supplierFromStore(s){
   const sn = normStore_(s);
@@ -361,50 +411,61 @@ function supplierFromStore(s){
   return best;
 }
 
-const DISCOUNT_RE = /(割引|値引|セール|クーポン|ポイント利用|ポイント値引|[%％]\s*off|割\s*引)/i;
+const DISCOUNT_RE = /(割引|値引|セール|クーポン|ポイント利用|ポイント値引|[%％]\s*off|割\s*引|^[▲△])/i;
 function isDiscount(it){
-  return (Number(it.amount) < 0) || DISCOUNT_RE.test(String(it.name||''));
+  return it.kind === 'discount' || it.kind === 'receipt_discount' || (Number(it.amount) < 0) || DISCOUNT_RE.test(String(it.name||''));
 }
+// 合計 total を、各商品の金額の割合で配分（端数は一番高い商品で調整）
+function allocate(items, total){
+  const base = items.reduce((a,it)=>a+it.amount,0);
+  if(!items.length || base <= 0) return items;
+  const out = items.map(it=>({...it, amount: Math.round(total * it.amount / base)}));
+  const diff = total - out.reduce((a,it)=>a+it.amount,0);
+  if(diff){ const top = out.reduce((a,b)=> b.amount > a.amount ? b : a); top.amount += diff; }
+  return out;
+}
+// 値引きを商品に反映。商品値引き→対象の商品から引く／会計全体の値引き→金額の割合で按分
 function applyDiscounts(items){
-  const out = [];
+  const out = []; let receiptDisc = 0;
   for(const it of (items||[])){
+    const amt = Number(it.amount)||0;
     if(isDiscount(it)){
-      const amt = Math.abs(Number(it.amount)||0);
-      if(out.length) out[out.length-1].amount = (Number(out[out.length-1].amount)||0) - amt;
+      const d = Math.abs(amt);
+      if(it.kind === 'receipt_discount' || /ポイント/.test(String(it.name||''))){ receiptDisc += d; continue; }
+      const t = Number.isInteger(it.target) && out[it.target] ? out[it.target] : out[out.length-1];
+      if(t) t.amount -= d; else receiptDisc += d;
       continue;
     }
-    out.push({...it, amount: Number(it.amount)||0});
+    out.push({ date:it.date, name:it.name, amount:amt });
   }
-  return out;
+  if(receiptDisc && out.length){
+    const sum = out.reduce((a,it)=>a+it.amount,0);
+    return { items: allocate(out, sum - receiptDisc), receiptDisc };
+  }
+  return { items: out, receiptDisc: 0 };
 }
 
 // ===== 税込への換算（アプリ側の計算で判定） =====
 // ① 明細の合計がレシート合計と一致 → もともと税込
-// ② 明細の合計×1.1 がレシート合計と一致 → 税抜なので換算
+// ② 明細の合計＋印字の消費税、または ×1.1 がレシート合計と一致 → 税抜なので換算
 // ③ 合計が読めなかった時だけAIの判定（taxMode）に従う
+// 税抜→税込は、1品ずつ×1.1ではなく「レシートの合計」を金額の割合で配分するので、合計がぴったり合う
 function toTaxIncluded(items, res){
   const sum = items.reduce((a,it)=>a+it.amount,0);
   let mode = res.taxMode;
   if(res.total){
     if(Math.abs(sum - res.total) <= 1) mode = '込';
+    else if(res.tax && Math.abs(sum + res.tax - res.total) <= 1) mode = '抜';
     else if(Math.abs(Math.round(sum*TAX_RATE) - res.total) <= 2) mode = '抜';
   }
   if(mode !== '抜') return { items, converted:false };
-  const conv = items.map(it=>({...it, amount: Math.round(it.amount*TAX_RATE)}));
-  // 1商品ずつ四捨五入すると合計が数円ずれるので、ずれは一番高い商品で吸収
-  if(res.total && conv.length){
-    const diff = res.total - conv.reduce((a,it)=>a+it.amount,0);
-    if(diff && Math.abs(diff) <= conv.length){
-      const top = conv.reduce((a,b)=> b.amount > a.amount ? b : a);
-      top.amount += diff;
-    }
-  }
-  return { items:conv, converted:true };
+  const target = (res.total && Math.abs(res.total - sum*TAX_RATE) <= Math.max(3, items.length)) ? res.total : Math.round(sum*TAX_RATE);
+  return { items: allocate(items, target), converted:true };
 }
 
 function esc(s){ return String(s||'').replace(/"/g,'&quot;'); }
 function rowHtml(it){
-  return `<tr>
+  return `<tr data-phone="${esc(it.phone)}">
     <td><input value="${(it.date||'').replace(/"/g,'')}" style="width:96px"></td>
     <td><input value="${esc(it.name)}"></td>
     <td class="num"><input type="number" value="${it.amount||0}" style="width:80px"></td>
@@ -423,18 +484,21 @@ $('analyze').onclick = async () => {
     const warnings = [], notes = [];
     for(let i=0;i<images.length;i++){
       showAnalyzeStatus('info', `解析中… (${i+1}/${images.length}枚目)`);
-      const res = await analyzeOne(images[i], (status, attempt, max, waitMs) => {
+      const res = await analyzeOne(images[i], (status, attempt, max, waitMs, next) => {
+        if(status === 'switch'){ showAnalyzeStatus('info', `無料枠の上限のため ${next} に切り替えて続けます… (${i+1}/${images.length}枚目)`); return; }
         const reason = status === 429 ? 'レート制限(429)' : 'サーバー一時エラー(503)';
         showAnalyzeStatus('info', `${reason}のため${waitMs/1000}秒待って自動再試行します… (${attempt}/${max}回目, ${i+1}/${images.length}枚目)`);
       });
-      const raw = applyDiscounts(res.items || []);
+      const { items: raw, receiptDisc } = applyDiscounts(res.items || []);
+      if(receiptDisc) notes.push(`${i+1}枚目：お会計全体の値引き ¥${receiptDisc.toLocaleString()} を各商品の金額の割合で配分しました`);
       const { items, converted } = toTaxIncluded(raw, res);
-      if(converted) notes.push(`${i+1}枚目：税抜表示だったので税込（×1.1）に換算しました`);
+      if(converted) notes.push(`${i+1}枚目：税抜表示だったので、合計（税込）を各商品の金額の割合で配分しました`);
 
       const receiptStore = res.store || '';
-      const supplier = supplierByKey(res.storeKey, receiptStore) || supplierFromStore(receiptStore);
-      if(!supplier) warnings.push(`${i+1}枚目：店名「${receiptStore || '読めず'}」を仕入先リストと照合できませんでした。黄色の欄から選んでください`);
-      items.forEach(it => { it.store = receiptStore; it.supplier = supplier; });
+      const learned = supplierFromLearn(res.phone, receiptStore);
+      const supplier = learned || supplierByKey(res.storeKey, receiptStore) || supplierFromStore(receiptStore);
+      if(!supplier) warnings.push(`${i+1}枚目：店名「${receiptStore || '読めず'}」を仕入先リストと照合できませんでした。黄色の欄から選んでください（一度選んで追加すると次回から自動で当たります）`);
+      items.forEach(it => { it.store = receiptStore; it.supplier = supplier; it.phone = res.phone || ''; });
 
       const sum = items.reduce((a,it)=>a+(Number(it.amount)||0),0);
       if(res.total && Math.abs(sum - res.total) > 1){
@@ -465,7 +529,7 @@ $('addRow').onclick = () => {
 function collectRows(){
   return [...$('tbl').querySelectorAll('tbody tr')].map(tr=>{
     const c = tr.querySelectorAll('input');
-    return { date:c[0].value.trim(), name:c[1].value.trim(), amount:Number(c[2].value)||0, store:c[3].value.trim(), supplier:c[4].value.trim() };
+    return { date:c[0].value.trim(), name:c[1].value.trim(), amount:Number(c[2].value)||0, store:c[3].value.trim(), supplier:c[4].value.trim(), phone: tr.dataset.phone||'' };
   }).filter(r=>r.name);
 }
 
@@ -478,9 +542,9 @@ $('addBtn').onclick = async () => {
   try{
     const res = await fetch(store.u, { method:'POST',
       headers:{'Content-Type':'text/plain;charset=utf-8'},
-      body: JSON.stringify({ token: store.t, rows }) });
+      body: JSON.stringify({ token: store.t, rows: rows.map(({phone, ...r})=>r) }) });
     const out = await res.json();
-    if(out.ok){ showStatus('ok', out.added+'件を管理表に追加しました ✅'); $('tbl').querySelector('tbody').innerHTML=''; images=[]; renderThumbs(); }
+    if(out.ok){ rememberStores(rows); showStatus('ok', out.added+'件を管理表に追加しました ✅'); $('tbl').querySelector('tbody').innerHTML=''; images=[]; renderThumbs(); }
     else { showStatus('err','追加できませんでした: '+(out.error||'不明')); }
   }catch(e){ showStatus('err','通信エラー: '+e.message+'（GASのデプロイ設定をご確認ください）'); }
   finally{ $('addBtn').disabled=false; $('addBtn').textContent='管理表に追加'; }
