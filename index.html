@@ -210,7 +210,8 @@ const PROMPT_BASE = `あなたは日本の中古品店（トレジャーファ�
   1. %の値引きは「対象商品の金額の合計 × %」が値引き額と一致する組み合わせを探す（例: ¥3,900の服3点に20%OFF → 11,700×20%＝2,340）
   2. 金額だけでは決まらない時（同じ値段の商品が複数ある等）は品目の種類で判断する。セール◯%OFFは衣類(トップス/アウター/パンツ等)にまとめてかかり、バッグ・リュック・靴・小物は対象外のことが多い
   3. 「◯円引」「販売◯円引」のような円の値引きは、値札に付いた個別の値引きで、通常1商品だけにかかる。%の値引きの対象になっていない商品を優先して選ぶ
-  4. 値引き行が商品のすぐ下にある場合は、その商品だけにかかる
+  4. 値引き行が商品のすぐ下（商品コードの行の下を含む）にある場合は、その商品だけにかかる。トレジャーファクトリー/トレファクのレシートはこの形で、「50%割引」などは直前の商品だけにかかる
+- 「全社キャンペーン◯円割引」「キャンペーン割引」「全品◯円引」「お会計から◯円引」のように、お店全体・お会計全体のキャンペーン値引きは、どこに印字されていても kind:"receipt_discount"（全商品にかかる）。直前の商品の値引きと間違えないこと
 - 小計の下にある「小計値引」「会計値引」「お会計から◯%OFF」「クーポン(会計全体)」のように、特定の商品ではなくお会計全体にかかる値引きは kind:"receipt_discount"。
 - 金額の前の「▲」「-」「△」は値引き（マイナス）の印。
 - 商品行は kind:"item"。
@@ -502,12 +503,15 @@ function resolvePctTargets(prices, aiT, pct, D, names){
   }
   return { idx: aiT, sure: false };
 }
+// 円の値引きでこの言葉が入っていたら、お会計全体の値引き（全商品に配分）とみなす（例：トレファクの「全社キャンペーン500円割引」）
+const RECEIPT_WIDE_RE = /(全社|キャンペーン|全品|全商品|お会計|会計|お買上|お買い上げ|合計から|小計から|クーポン)/;
 function applyDiscounts(items){
   const out = [], discs = []; let receiptDisc = 0;
   for(const it of (items||[])){
     const amt = Number(it.amount)||0;
     if(isDiscount(it)){
-      if(it.kind === 'receipt_discount' || /ポイント/.test(String(it.name||''))){ receiptDisc += Math.abs(amt); continue; }
+      if(it.kind === 'receipt_discount' || /ポイント/.test(String(it.name||''))
+         || (!discountPercent(it) && RECEIPT_WIDE_RE.test(String(it.name||'')))){ receiptDisc += Math.abs(amt); continue; }
       discs.push({ it, D: Math.abs(amt), prev: out.length - 1 });
       continue;
     }
