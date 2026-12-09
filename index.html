@@ -53,6 +53,10 @@
   .bigpick { flex:1; background:#eef1f4; color:#1f2937; border:1px solid var(--line); border-radius:12px; padding:20px 10px; font-size:16px; font-weight:bold; display:flex; flex-direction:column; align-items:center; gap:6px; cursor:pointer; }
   .bigpick .ic { font-size:28px; }
   .bigpick:active { background:#e2e8f0; }
+  .seg { display:flex; background:#eef1f4; border-radius:10px; padding:4px; gap:4px; margin-bottom:12px; }
+  .seg button { flex:1; background:transparent; color:#374151; padding:10px; }
+  .seg button.on { background:#fff; color:var(--accent2); box-shadow:0 1px 3px rgba(0,0,0,.12); }
+  td select { border:none; padding:6px; font-size:13px; background:#fff; width:auto; }
 </style>
 </head>
 <body>
@@ -86,6 +90,11 @@
 
   <div class="card">
     <h2>② レシート写真</h2>
+    <div class="seg">
+      <button id="modeBuy" class="on">🛍️ 仕入れ</button>
+      <button id="modeExp">🧾 経費</button>
+    </div>
+    <div class="hint" id="modeHint" style="margin:-4px 0 10px;"></div>
     <div class="pickrow">
       <button class="bigpick" id="btnCam"><span class="ic">📷</span>撮影</button>
       <button class="bigpick" id="btnLib"><span class="ic">🖼️</span>アルバムから選択</button>
@@ -97,6 +106,21 @@
     <div style="height:12px"></div>
     <button class="btn-main" id="analyze" disabled>解析する</button>
     <div class="status" id="analyzeStatus"></div>
+  </div>
+
+  <div class="card" id="expCard" style="display:none;">
+    <h2>③ 経費を確認・修正してから追加</h2>
+    <div class="hint">レシートの品目を費目ごとにまとめて税込にしています。費目・内容・金額は直せます。食べ物など私用と判断したものは除いています（下のメッセージを確認）。</div>
+    <table id="expTbl">
+      <thead><tr><th>支払日</th><th>費目区分</th><th>内容</th><th>金額(税込)</th><th></th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <div style="height:12px"></div>
+    <div class="row-flex">
+      <button class="btn-main" id="addExpBtn">経費シートに追加</button>
+      <button class="btn-sub" id="addExpRow">行を手動追加</button>
+    </div>
+    <div class="status" id="expStatus"></div>
   </div>
 
   <div class="card" id="resultCard" style="display:none;">
@@ -215,10 +239,10 @@ const MAX_RETRIES_503 = 3;
 const MAX_RETRIES_429 = 1;
 const sleep = ms => new Promise(r=>setTimeout(r, ms));
 
-async function analyzeOnce(img, model){
+async function analyzeOnce(img, model, prompt){
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(store.k)}`;
   const body = {
-    contents:[{ parts:[ {text:buildPrompt()}, {inline_data:{mime_type:img.mime, data:img.base64}} ] }],
+    contents:[{ parts:[ {text:prompt || buildPrompt()}, {inline_data:{mime_type:img.mime, data:img.base64}} ] }],
     generationConfig:{ responseMimeType:"application/json", temperature:0,
       // 軽量モデルは標準だと「考える」処理が無いので、検算のために少し考えさせる
       ...(model.includes('lite') ? { thinkingConfig:{ thinkingBudget:2048 } } : {}) }
@@ -257,6 +281,7 @@ async function analyzeOnce(img, model){
     storeKey: String(json.storeKey || '').trim(),
     phone: json.phone || '',
     address: json.address || '',
+    raw: json,
   };
 }
 
@@ -265,10 +290,10 @@ function modelChain(){
   const all = ['gemini-2.5-pro','gemini-2.5-flash','gemini-2.5-flash-lite'];
   return all.slice(Math.max(0, all.indexOf(store.m)));
 }
-async function analyzeOne(img, onRetry){
+async function analyzeOne(img, onRetry, prompt){
   const chain = modelChain();
   for(let mi=0; mi<chain.length; mi++){
-    try{ return await analyzeWithRetry(img, chain[mi], onRetry, mi < chain.length-1); }
+    try{ return await analyzeWithRetry(img, chain[mi], onRetry, mi < chain.length-1, prompt); }
     catch(e){
       if((e.status === 429 || e.status === 404 || e.status === 403) && mi < chain.length-1){
         if(onRetry) onRetry('switch', 0, 0, 0, chain[mi+1]);
@@ -278,11 +303,11 @@ async function analyzeOne(img, onRetry){
     }
   }
 }
-async function analyzeWithRetry(img, model, onRetry, canSwitch){
+async function analyzeWithRetry(img, model, onRetry, canSwitch, prompt){
   let n503 = 0, n429 = 0;
   for(;;){
     try{
-      return await analyzeOnce(img, model);
+      return await analyzeOnce(img, model, prompt);
     }catch(e){
       if(e.status === 503 && n503 < MAX_RETRIES_503){
         const waitMs = 2000 * Math.pow(2, n503++);
@@ -335,6 +360,9 @@ async function loadSuppliers(){
     const out = await res.json();
     if(out.ok && Array.isArray(out.suppliers) && out.suppliers.length){
       SUPPLIERS = out.suppliers; populateSuppliers();
+    }
+    if(out.ok && Array.isArray(out.expenseCategories) && out.expenseCategories.length){
+      EXP_CATS = out.expenseCategories; EXP_CATS_FROM_SHEET = true;
     }
   }catch(e){ /* 取れなければ予備リストのまま */ }
 }
@@ -436,7 +464,7 @@ function applyDiscounts(items){
       if(t) t.amount -= d; else receiptDisc += d;
       continue;
     }
-    out.push({ date:it.date, name:it.name, amount:amt });
+    out.push({ date:it.date, name:it.name, amount:amt, category:it.category });
   }
   if(receiptDisc && out.length){
     const sum = out.reduce((a,it)=>a+it.amount,0);
@@ -476,6 +504,7 @@ function rowHtml(it){
 }
 
 $('analyze').onclick = async () => {
+  if(MODE === 'exp') return analyzeExpenses();
   showAnalyzeStatus('', '');
   if(!store.k){ showAnalyzeStatus('err','先に Gemini APIキー を入力してください'); return; }
   $('analyze').disabled = true; $('analyze').textContent = '解析中…';
@@ -557,6 +586,148 @@ $('copyBtn').onclick = () => {
 };
 
 function showStatus(type,msg){ const s=$('status'); s.className='status '+type; s.textContent=msg; }
+
+/* ===================== 経費モード ===================== */
+let MODE = localStorage.getItem('receipt_mode') === 'exp' ? 'exp' : 'buy';
+let EXP_CATS = ['荷造運賃','消耗品費','通信費','旅費交通費']; // 管理表の経費シートのプルダウンから読み込む（読めなければこの予備）
+let EXP_CATS_FROM_SHEET = false;
+
+function setMode(m){
+  MODE = m; localStorage.setItem('receipt_mode', m);
+  $('modeBuy').classList.toggle('on', m === 'buy');
+  $('modeExp').classList.toggle('on', m === 'exp');
+  $('modeHint').textContent = m === 'exp'
+    ? 'ガソリン・駐車場・梱包資材・送料などのレシートを、管理表の「経費」シートに追加します。'
+    : '仕入れたレシートを、管理表の「管理表」シートに追加します。';
+  $('analyze').textContent = m === 'exp' ? '経費として解析する' : '解析する';
+  $('resultCard').style.display = 'none'; $('expCard').style.display = 'none';
+  showAnalyzeStatus('', '');
+}
+$('modeBuy').onclick = ()=> setMode('buy');
+$('modeExp').onclick = ()=> setMode('exp');
+setMode(MODE);
+
+function buildExpensePrompt(){
+  return `あなたは日本の個人事業（古着のフリマ転売）の経費レシートを読み取る経理係です。写真が斜めでも、各行と右端の金額の対応を丁寧に確認して読み取ってください。
+次のJSONだけを返してください（説明やマークダウン不要）。
+{"store":"店名","date":"YYYY/MM/DD","taxMode":"込 または 抜","subtotal":小計の整数,"tax":消費税額の整数,"total":合計金額の整数,"items":[{"kind":"item または discount または receipt_discount","target":値引き対象の商品番号(0始まり・itemだけ数える。discountの時のみ),"name":"品名","amount":金額の整数(円・印字どおり),"category":"費目区分"}],"check":"明細の合計と合計欄が合うかの自己確認メモ(1行)"}
+
+金額のルール:
+- amount は印字された数字をそのまま書く（税込への換算はしない。こちらで行う）。値引きは独立した行でマイナス。
+- 金額の前の「▲」「-」「△」は値引き。小計の下の会計全体の値引き・ポイント利用は kind:"receipt_discount"。
+- 合計・小計・お釣り・預り・消費税・ポイント残高・支払方法の行は items に入れない。
+- ガソリンは「ハイオク/レギュラー ◯◯L」の行の金額を使う。駐車場は駐車料金の行を使う。
+- 答える前に items の合計が小計か合計と合うか確かめ、合わなければ読み直す。
+
+費目区分のルール（category は次の候補から必ず1つ。候補にない言葉は使わない）:
+候補: ${EXP_CATS.join(' / ')}
+- ガソリン・軽油・駐車場・高速/ETC・電車・バス・タクシー → 旅費交通費
+- 送料・切手・レターパック・宅配便の運賃・ゆうパケット/ネコポス等の専用箱や袋 → 荷造運賃
+- 布テープ・OPP袋・緩衝材・段ボール・梱包用品・ハンガー・文房具・電池・撮影用品 など使えばなくなる・安価な備品 → 消耗品費
+- スマホ料金・Wi-Fi・プリペイドSIM → 通信費
+- 上の候補に合う区分が無いが仕事に使う物は、候補の中で一番近いものを選ぶ
+- 食べ物・飲み物・たばこ・日用品(洗剤・ティッシュ等)・衣類など明らかに私用のものは category を "私用" にする（経費に入れない）
+
+date はレシートの購入日。store はレシート上部の店名（チェーン名＋店舗名）。`;
+}
+
+function expRowHtml(r){
+  const opts = EXP_CATS.map(c=>`<option${c===r.category?' selected':''}>${c}</option>`).join('')
+    + (r.category && !EXP_CATS.includes(r.category) ? `<option selected>${esc(r.category)}</option>` : '');
+  return `<tr>
+    <td><input value="${(r.date||'').replace(/"/g,'')}" style="width:96px"></td>
+    <td><select>${opts}</select></td>
+    <td><input value="${esc(r.content)}"></td>
+    <td class="num"><input type="number" value="${r.amount||0}" style="width:80px"></td>
+    <td><button class="btn-danger" onclick="this.closest('tr').remove()">削除</button></td>
+  </tr>`;
+}
+
+// 短い店名（チェーン名）を内容の後ろに添える
+function shortStore(s){ return String(s||'').replace(/\s+/g,' ').trim().split(' ')[0].slice(0,12); }
+
+async function analyzeExpenses(){
+  showAnalyzeStatus('', '');
+  if(!store.k){ showAnalyzeStatus('err','先に Gemini APIキー を入力してください'); return; }
+  $('analyze').disabled = true; $('analyze').textContent = '解析中…';
+  try{
+    let rows = []; const warnings = [], notes = [];
+    for(let i=0;i<images.length;i++){
+      showAnalyzeStatus('info', `解析中… (${i+1}/${images.length}枚目)`);
+      const res = await analyzeOne(images[i], (status, attempt, max, waitMs, next) => {
+        if(status === 'switch'){ showAnalyzeStatus('info', `無料枠の上限のため ${next} に切り替えて続けます… (${i+1}/${images.length}枚目)`); return; }
+        showAnalyzeStatus('info', `${status === 429 ? 'レート制限(429)' : 'サーバー一時エラー(503)'}のため${waitMs/1000}秒待って自動再試行します… (${i+1}/${images.length}枚目)`);
+      }, buildExpensePrompt());
+      const raw = res.raw || {};
+      const date = raw.date || (raw.items && raw.items[0] && raw.items[0].date) || '';
+      // 値引き→税込の順に反映（仕入れと同じ計算）
+      const { items: disc, receiptDisc } = applyDiscounts(raw.items || []);
+      if(receiptDisc) notes.push(`${i+1}枚目：お会計全体の値引き ¥${receiptDisc.toLocaleString()} を配分しました`);
+      const { items, converted } = toTaxIncluded(disc, res);
+      if(converted) notes.push(`${i+1}枚目：税抜表示だったので税込にしました`);
+      const sum = items.reduce((a,it)=>a+it.amount,0);
+      if(res.total && Math.abs(sum - res.total) > 1) warnings.push(`${i+1}枚目：読み取り合計 ¥${sum.toLocaleString()} がレシート合計 ¥${res.total.toLocaleString()} と不一致。金額を確認してください`);
+
+      // 費目ごとにまとめる（私用は除外）
+      const groups = {}; const personal = [];
+      items.forEach(it=>{
+        const cat = String(it.category||'').trim();
+        if(cat === '私用'){ personal.push(`${it.name} ¥${it.amount.toLocaleString()}`); return; }
+        const key = EXP_CATS.includes(cat) ? cat : (EXP_CATS[0] || cat);
+        (groups[key] = groups[key] || []).push(it);
+      });
+      if(personal.length) notes.push(`${i+1}枚目：私用と判断して除外 → ${personal.join('、')}（経費なら「行を手動追加」で足してください）`);
+      const st = shortStore(res.store);
+      Object.keys(groups).forEach(cat=>{
+        const g = groups[cat];
+        const names = [...new Set(g.map(x=>String(x.name||'').trim()).filter(Boolean))];
+        const content = (names.slice(0,3).join('・') + (names.length>3 ? ' 他' : '')) + (st ? `（${st}）` : '');
+        rows.push({ date, category:cat, content, amount: g.reduce((a,x)=>a+x.amount,0) });
+      });
+    }
+    $('expTbl').querySelector('tbody').innerHTML = rows.map(expRowHtml).join('');
+    $('expCard').style.display = 'block';
+    if(!EXP_CATS_FROM_SHEET) notes.push('※費目区分の一覧を管理表から読めなかったので、予備の一覧を使っています（GASを更新すると管理表の一覧になります）');
+    if(warnings.length) showAnalyzeStatus('err', '⚠️ ' + warnings.concat(notes).join('\n'));
+    else if(notes.length) showAnalyzeStatus('info', notes.join('\n'));
+    $('expStatus').className = 'status info';
+    $('expStatus').textContent = rows.length + '件にまとめました。内容を確認して「経費シートに追加」を押してください。';
+  }catch(e){ showAnalyzeStatus('err', e.message); }
+  finally{ $('analyze').disabled = false; $('analyze').textContent = '経費として解析する'; }
+}
+
+function collectExpRows(){
+  return [...$('expTbl').querySelectorAll('tbody tr')].map(tr=>{
+    const inp = tr.querySelectorAll('input');
+    return { date: inp[0].value.trim(), category: tr.querySelector('select').value, content: inp[1].value.trim(), amount: Number(inp[2].value)||0 };
+  }).filter(r => r.content || r.amount);
+}
+$('addExpRow').onclick = ()=>{
+  const today = new Date(); const d = `${today.getFullYear()}/${today.getMonth()+1}/${today.getDate()}`;
+  $('expTbl').querySelector('tbody').insertAdjacentHTML('beforeend', expRowHtml({date:d, category:EXP_CATS[0], content:'', amount:0}));
+};
+$('addExpBtn').onclick = async ()=>{
+  const st = $('expStatus');
+  const say = (t,m)=>{ st.className = 'status '+t; st.textContent = m; };
+  if(!store.u || !store.t){ say('err','GASのURLと合言葉を設定してください'); return; }
+  const rows = collectExpRows();
+  if(!rows.length){ say('err','追加する行がありません'); return; }
+  if(rows.some(r=>!r.amount)){ say('err','金額が0の行があります。直すか削除してください'); return; }
+  $('addExpBtn').disabled = true; $('addExpBtn').textContent = '追加中…';
+  try{
+    // 仕入れ用の rows ではなく expenses で送る（GASが古いままでも管理表に紛れ込まない）
+    const res = await fetch(store.u, { method:'POST', headers:{'Content-Type':'text/plain;charset=utf-8'},
+      body: JSON.stringify({ token: store.t, action:'addExpense', expenses: rows }) });
+    const out = await res.json();
+    if(out.ok && typeof out.expenseAdded === 'number'){
+      say('ok', out.expenseAdded + '件を経費シートに追加しました ✅');
+      $('expTbl').querySelector('tbody').innerHTML = ''; images = []; renderThumbs();
+    } else if(out.ok){
+      say('err','GASが古いままのため、経費を追加できませんでした（何も書き込まれていません）。GASのコードを更新して、デプロイし直してください。');
+    } else { say('err','追加できませんでした: ' + (out.error || '不明')); }
+  }catch(e){ say('err','通信エラー: '+e.message); }
+  finally{ $('addExpBtn').disabled = false; $('addExpBtn').textContent = '経費シートに追加'; }
+};
 </script>
 </main>
 </body>
