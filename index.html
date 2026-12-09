@@ -200,12 +200,17 @@ setCollapsed(settingsComplete());
 //         店名は仕入先リストを渡して「どの店か」を選ばせる
 const PROMPT_BASE = `あなたは日本の中古品店（トレジャーファクトリー/トレファク、セカンドストリート/2nd STREET/セカスト、ハードオフ/モードオフ 等）のレシート（領収書）を読み取る専門係です。写真が斜めや湾曲していても、各行とその右端の金額の対応を一つずつ丁寧に確認して正確に読み取ってください。
 画像から明細を抽出し、次のJSONだけを返してください（前後の説明やマークダウンは一切不要）。
-{"store":"店舗名","storeKey":"候補リストのkey または 空文字","phone":"レシートの電話番号","address":"レシートの住所","taxMode":"込 または 抜","subtotal":小計の整数,"tax":消費税額の整数,"total":合計金額の整数,"items":[{"kind":"item または discount または receipt_discount","target":値引き対象の商品の番号(0始まり・itemだけ数える。discountの時のみ),"name":"品名 または 値引きの表記","amount":金額の整数(円),"date":"YYYY/MM/DD"}],"check":"明細の合計と合計欄が合うかの自己確認メモ(1行)"}
+{"store":"店舗名","storeKey":"候補リストのkey または 空文字","phone":"レシートの電話番号","address":"レシートの住所","taxMode":"込 または 抜","subtotal":小計の整数,"tax":消費税額の整数,"total":合計金額の整数,"items":[{"kind":"item または discount または receipt_discount","targets":[値引き対象の商品の番号(0始まり・itemだけ数える)を全部。discountの時のみ],"percent":値引き率の数字(例 20。%表記が無ければ null),"name":"品名 または 値引きの表記","amount":金額の整数(円),"date":"YYYY/MM/DD"}],"check":"明細の合計と合計欄が合うかの自己確認メモ(1行)"}
 
 レシートの構造:
 - 明細は「商品行」と「値引き行」が上から順に並ぶ。金額は各行の右端にある。
 - 商品行の下に、その商品の商品コード（10桁以上の数字だけの行）が入ることがある。数字だけの行は商品ではないので出力しない。
-- 「50%割引」「▲イベント200円割引」「値引き」「クーポン」などの値引き行は、基本は直前の商品に対する値引き → kind:"discount"、target にその商品の番号。
+- 「50%割引」「▲イベント200円割引」「値引き」「クーポン」「セール20%OFF」「販売200円引」などの値引き行は kind:"discount"。対象の商品の番号を targets に全部入れる。
+- 値引き行は、直前の1商品にかかるとは限らない。セカンドストリートのように、商品を全部並べたあとに値引き行がまとめて印字され、1つの値引きが複数の商品にかかることがある。次の手順で対象を決める:
+  1. %の値引きは「対象商品の金額の合計 × %」が値引き額と一致する組み合わせを探す（例: ¥3,900の服3点に20%OFF → 11,700×20%＝2,340）
+  2. 金額だけでは決まらない時（同じ値段の商品が複数ある等）は品目の種類で判断する。セール◯%OFFは衣類(トップス/アウター/パンツ等)にまとめてかかり、バッグ・リュック・靴・小物は対象外のことが多い
+  3. 「◯円引」「販売◯円引」のような円の値引きは、値札に付いた個別の値引きで、通常1商品だけにかかる。%の値引きの対象になっていない商品を優先して選ぶ
+  4. 値引き行が商品のすぐ下にある場合は、その商品だけにかかる
 - 小計の下にある「小計値引」「会計値引」「お会計から◯%OFF」「クーポン(会計全体)」のように、特定の商品ではなくお会計全体にかかる値引きは kind:"receipt_discount"。
 - 金額の前の「▲」「-」「△」は値引き（マイナス）の印。
 - 商品行は kind:"item"。
@@ -458,25 +463,90 @@ function allocate(items, total){
   if(diff){ const top = out.reduce((a,b)=> b.amount > a.amount ? b : a); top.amount += diff; }
   return out;
 }
-// 値引きを商品に反映。商品値引き→対象の商品から引く／会計全体の値引き→金額の割合で按分
+// ===== 値引きの反映 =====
+// ・%の値引き：対象商品の合計×% が値引き額と合うかを計算で確かめる。
+//   合わなければ、計算が合う組み合わせのうちAIの答えに一番近いものに直す。
+// ・円の値引き：AIが選んだ商品（無ければ直前の商品）から引く。複数なら金額の割合で配分。
+// ・会計全体の値引き：全商品に金額の割合で配分。
+function discountPercent(it){
+  const p = Number(it.percent);
+  if(p > 0 && p < 100) return p;
+  const m = String(it.name||'').normalize('NFKC').match(/(\d{1,2})\s*%/);
+  return m ? Number(m[1]) : 0;
+}
+function pctMatches(prices, idx, pct, D){
+  const sum = idx.reduce((a,i)=>a+prices[i],0);
+  const perItem = idx.reduce((a,i)=>a+Math.round(prices[i]*pct/100),0);
+  return idx.length && (Math.abs(Math.round(sum*pct/100) - D) <= 1 || Math.abs(perItem - D) <= 1 || Math.abs(Math.floor(sum*pct/100) - D) <= 1);
+}
+// セール◯%OFFは衣類にかかり、バッグ・靴・小物は対象外のことが多い（同点の時の決め手）
+const NON_APPAREL_RE = /(リュック|バッグ|バック|鞄|かばん|カバン|ポーチ|財布|靴|シューズ|スニーカー|ブーツ|サンダル|パンプス|帽子|キャップ|ハット|ベルト|時計|アクセ|ネックレス|リング|サングラス|小物)/;
+function resolvePctTargets(prices, aiT, pct, D, names){
+  if(aiT.length && pctMatches(prices, aiT, pct, D)) return { idx: aiT, sure: true };
+  const n = prices.length, hits = [];
+  if(n <= 16){
+    for(let mask=1; mask < (1<<n); mask++){
+      const idx = []; for(let i=0;i<n;i++) if(mask & (1<<i)) idx.push(i);
+      if(pctMatches(prices, idx, pct, D)) hits.push(idx);
+    }
+  }
+  if(hits.length === 1) return { idx: hits[0], sure: true };
+  if(hits.length > 1){
+    // AIの答えに一番近い組み合わせ（重なりが多く、違いが少ないもの）
+    const aiScore = idx => idx.filter(i=>aiT.includes(i)).length*2 - idx.filter(i=>!aiT.includes(i)).length - aiT.filter(i=>!idx.includes(i)).length;
+    const bagCount = idx => idx.filter(i=>NON_APPAREL_RE.test(String((names||[])[i]||''))).length;
+    // AIの答えに近いものが最優先、同点ならバッグ等を含まない方
+    hits.sort((a,b)=> (aiScore(b)-aiScore(a)) || (bagCount(a)-bagCount(b)));
+    // AIの答えは計算と合わなかったので、どれを選んでも「推測」扱い（確認を促す）
+    return { idx: hits[0], sure: false };
+  }
+  return { idx: aiT, sure: false };
+}
 function applyDiscounts(items){
-  const out = []; let receiptDisc = 0;
+  const out = [], discs = []; let receiptDisc = 0;
   for(const it of (items||[])){
     const amt = Number(it.amount)||0;
     if(isDiscount(it)){
-      const d = Math.abs(amt);
-      if(it.kind === 'receipt_discount' || /ポイント/.test(String(it.name||''))){ receiptDisc += d; continue; }
-      const t = Number.isInteger(it.target) && out[it.target] ? out[it.target] : out[out.length-1];
-      if(t) t.amount -= d; else receiptDisc += d;
+      if(it.kind === 'receipt_discount' || /ポイント/.test(String(it.name||''))){ receiptDisc += Math.abs(amt); continue; }
+      discs.push({ it, D: Math.abs(amt), prev: out.length - 1 });
       continue;
     }
     out.push({ date:it.date, name:it.name, amount:amt, category:it.category });
   }
+  const prices = out.map(x=>x.amount); // %は値引き前の金額で計算する
+  const discNotes = [], doubts = [];
+  // %の値引きを先に処理し、その対象になった商品を覚えておく（円の値引きの対象選びに使う）
+  discs.sort((a,b)=> (discountPercent(b.it)?1:0) - (discountPercent(a.it)?1:0));
+  const pctCovered = new Set();
+  for(const d of discs){
+    let aiT = Array.isArray(d.it.targets) ? d.it.targets : (Number.isInteger(d.it.target) ? [d.it.target] : []);
+    aiT = [...new Set(aiT.map(Number).filter(i=>Number.isInteger(i) && i>=0 && i<out.length))];
+    const pct = discountPercent(d.it);
+    let idx, sure;
+    if(pct){ ({ idx, sure } = resolvePctTargets(prices, aiT, pct, d.D, out.map(x=>x.name))); idx.forEach(i=>pctCovered.add(i)); }
+    else {
+      idx = aiT; sure = aiT.length > 0;
+      if(!idx.length){ // AIが対象を答えなかった円の値引き：%値引きの対象外の商品が1つだけならそれ
+        const rest = out.map((_,i)=>i).filter(i=>!pctCovered.has(i));
+        if(rest.length === 1 && pctCovered.size) idx = rest;
+      }
+    }
+    if(!idx.length){ if(d.prev >= 0){ idx = [d.prev]; } else { receiptDisc += d.D; continue; } }
+    // 対象の商品に配分（%は各商品の金額×%、円は金額の割合）
+    const base = idx.reduce((a,i)=>a+out[i].amount,0) || 1;
+    const shares = idx.map(i => pct ? Math.round(prices[i]*pct/100) : Math.round(d.D*out[i].amount/base));
+    const diff = d.D - shares.reduce((a,b)=>a+b,0);
+    if(diff){ let k = 0; idx.forEach((i,j)=>{ if(out[i].amount > out[idx[k]].amount) k = j; }); shares[k] += diff; }
+    idx.forEach((i,j)=>{ out[i].amount -= shares[j]; });
+    const label = String(d.it.name||'値引き').replace(/^[・\s▲△-]+/,'');
+    const line = `${label} ¥${d.D.toLocaleString()} → ` + idx.map((i,j)=>`${String(out[i].name||'').split('/')[0]}(-¥${shares[j].toLocaleString()})`).join('・');
+    (sure ? discNotes : doubts).push(line);
+  }
   if(receiptDisc && out.length){
     const sum = out.reduce((a,it)=>a+it.amount,0);
-    return { items: allocate(out, sum - receiptDisc), receiptDisc };
+    return { items: allocate(out, sum - receiptDisc), receiptDisc, discNotes, doubts };
   }
-  return { items: out, receiptDisc: 0 };
+  return { items: out, receiptDisc: 0, discNotes, doubts };
 }
 
 // ===== 税込への換算（アプリ側の計算で判定） =====
@@ -524,7 +594,9 @@ $('analyze').onclick = async () => {
         const reason = status === 429 ? 'レート制限(429)' : 'サーバー一時エラー(503)';
         showAnalyzeStatus('info', `${reason}のため${waitMs/1000}秒待って自動再試行します… (${attempt}/${max}回目, ${i+1}/${images.length}枚目)`);
       });
-      const { items: raw, receiptDisc } = applyDiscounts(res.items || []);
+      const { items: raw, receiptDisc, discNotes, doubts } = applyDiscounts(res.items || []);
+      discNotes.forEach(t => notes.push(`${i+1}枚目：値引き ${t}`));
+      doubts.forEach(t => warnings.push(`${i+1}枚目：値引きの対象を推測しました。合っているか確認してください → ${t}`));
       if(receiptDisc) notes.push(`${i+1}枚目：お会計全体の値引き ¥${receiptDisc.toLocaleString()} を各商品の金額の割合で配分しました`);
       const { items, converted } = toTaxIncluded(raw, res);
       if(converted) notes.push(`${i+1}枚目：税抜表示だったので、合計（税込）を各商品の金額の割合で配分しました`);
@@ -617,7 +689,7 @@ setMode(MODE);
 function buildExpensePrompt(){
   return `あなたは日本の個人事業（古着のフリマ転売）の経費レシートを読み取る経理係です。写真が斜めでも、各行と右端の金額の対応を丁寧に確認して読み取ってください。
 次のJSONだけを返してください（説明やマークダウン不要）。
-{"store":"店名","date":"YYYY/MM/DD","taxMode":"込 または 抜","subtotal":小計の整数,"tax":消費税額の整数,"total":合計金額の整数,"items":[{"kind":"item または discount または receipt_discount","target":値引き対象の商品番号(0始まり・itemだけ数える。discountの時のみ),"name":"品名","amount":金額の整数(円・印字どおり),"category":"費目区分"}],"check":"明細の合計と合計欄が合うかの自己確認メモ(1行)"}
+{"store":"店名","date":"YYYY/MM/DD","taxMode":"込 または 抜","subtotal":小計の整数,"tax":消費税額の整数,"total":合計金額の整数,"items":[{"kind":"item または discount または receipt_discount","targets":[値引き対象の商品の番号(0始まり・itemだけ数える)を全部。discountの時のみ],"percent":値引き率の数字(例 20。%表記が無ければ null),"name":"品名","amount":金額の整数(円・印字どおり),"category":"費目区分"}],"check":"明細の合計と合計欄が合うかの自己確認メモ(1行)"}
 
 金額のルール:
 - amount は印字された数字をそのまま書く（税込への換算はしない。こちらで行う）。値引きは独立した行でマイナス。
@@ -668,7 +740,8 @@ async function analyzeExpenses(){
       const raw = res.raw || {};
       const date = raw.date || (raw.items && raw.items[0] && raw.items[0].date) || '';
       // 値引き→税込の順に反映（仕入れと同じ計算）
-      const { items: disc, receiptDisc } = applyDiscounts(raw.items || []);
+      const { items: disc, receiptDisc, doubts } = applyDiscounts(raw.items || []);
+      doubts.forEach(t => warnings.push(`${i+1}枚目：値引きの対象を推測しました。確認してください → ${t}`));
       if(receiptDisc) notes.push(`${i+1}枚目：お会計全体の値引き ¥${receiptDisc.toLocaleString()} を配分しました`);
       const { items, converted } = toTaxIncluded(disc, res);
       if(converted) notes.push(`${i+1}枚目：税抜表示だったので税込にしました`);
